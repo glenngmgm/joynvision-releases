@@ -202,7 +202,11 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
         # A failed read is not the same fact as "A2 is still shut", and printing
         # 0 for both is how a watch dies without anyone noticing.
         echo "$(date -u '+%H:%M:%S') cannot read whether A2 has opened - the watch is blind this hour" ;;
-      0|0.0) ;;
+      # SAY SO EVEN WHEN NOTHING HAPPENED. A watch that is silent while healthy
+      # cannot be told apart from a watch that never ran, which is exactly the
+      # bug this check was written to avoid in the first place.
+      0|0.0)
+        echo "$(date -u '+%H:%M:%S') A2 is still not sizeable in Batam (memory per core 0) - checked, nothing to take yet" ;;
       *)
       a2_open=yes
       echo "A2 HAS OPENED IN BATAM: maxPerOcpuInGBs=$a2max - asking for it as well from now on"
