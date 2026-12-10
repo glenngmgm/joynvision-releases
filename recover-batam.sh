@@ -254,14 +254,18 @@ except Exception:
     # Unreadable is NOT the same fact as "no host", and printing nothing for
     # both is how a watch dies quietly. This project has made that mistake.
     print("ERR"); sys.exit()
+# Every available configuration, largest first, because the report says whether
+# the HARDWARE exists and nothing about whether this account is ALLOWED it.
+# Oracle halved the allowance to 2 OCPU in October, so the largest host on offer
+# may still be refused on quota, and a window measured in seconds must not be
+# spent discovering that with nothing to fall back to.
 for s in avail:
     if s.get("availabilityStatus") == "AVAILABLE":
         c = s.get("instanceShapeConfig") or {}
         print("%s %s %s %s" % (s.get("instanceShape"),
                                int(float(c.get("ocpus") or 1)),
                                int(float(c.get("memoryInGBs") or 1)),
-                               s.get("faultDomain") or ""))
-        break' 2>/dev/null
+                               s.get("faultDomain") or ""))' 2>/dev/null
 }
 
 WATCH_SECONDS=${WATCH_SECONDS:-5}
@@ -271,6 +275,7 @@ tries=0
 a2_open=no
 a2_last=0
 cap_blind=0
+quota_no=""
 looks=0
 looks_last=$(date +%s)
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
@@ -331,39 +336,59 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
         fi ;;
       *)
         cap_blind=0
-        set -- $hit
-        echo "$(date -u '+%H:%M:%S') ORACLE SAYS A HOST EXISTS: $1 $2 OCPU / $3 GB ${4:-anywhere} - going for it now"
-        SHAPE_NAME=$1; OCPUS=$2; MEMGB=$3; FD_OVERRIDE=${4:-}
+        echo "$(date -u '+%H:%M:%S') ORACLE SAYS A HOST EXISTS:"
+        printf '%s\n' "$hit" | sed 's/^/   offered: /'
 
-        # KEEP TRYING WHILE THE HOST IS STILL THERE, NOT A FIXED NUMBER OF TIMES.
+        # LARGEST FIRST, AND DROP A SIZE THE MOMENT ORACLE SAYS IT IS NOT ALLOWED.
         #
+        # The report answers "is there a host", never "may you have one". A
+        # LimitExceeded therefore moves straight to the next smaller offer
+        # rather than being retried, because retrying a size the account is not
+        # allowed cannot ever succeed and the host will be gone in seconds.
+        #
+        # KEEP TRYING WHILE THE HOST IS STILL THERE, NOT A FIXED NUMBER OF TIMES.
         # A fixed burst of eight was the first version and a dry run showed why
-        # it is wrong: every one of the eight came back rate limited, so it would
-        # have given up 24 seconds in on a host that was still free. Rate
-        # limiting is temporary and a free host is not, so the thing to bound
-        # this by is the HOST, not our patience: ask again while the report still
-        # says it is there, and stop the moment it is gone. The minute cap is
-        # only there so a report stuck on AVAILABLE cannot trap the run.
-        burst=0
-        burst_until=$(( $(date +%s) + 90 ))
-        while [ "$(date +%s)" -lt "$burst_until" ]; do
-          burst=$(( burst + 1 ))
-          if ask_once; then
-            out yes
-            echo "took the host the capacity report found, after $burst attempt(s)"
-            exit 0
-          fi
-          sleep 3
-          still=$(capacity_now "$a2_open")
-          case "$still" in
-            ''|ERR)
-              echo "$(date -u '+%H:%M:%S') the host is gone after $burst attempt(s), somebody else took it - back to watching"
-              break ;;
+        # it was wrong: every one of the eight came back rate limited, so it
+        # would have abandoned a still-free host 24 seconds in. Rate limiting is
+        # temporary and a free host is not, so this is bounded by the HOST. The
+        # cap only stops a report stuck on AVAILABLE from trapping the run.
+        gone=no
+        while read -r cand; do
+          [ -n "$cand" ] || continue
+          set -- $cand
+          SHAPE_NAME=$1; OCPUS=$2; MEMGB=$3; FD_OVERRIDE=${4:-}
+          case " $quota_no " in
+            *" $OCPUS/$MEMGB "*)
+              echo "   skipping $OCPUS/$MEMGB, already refused on quota this run"; continue ;;
           esac
-        done
-        if [ "$(date +%s)" -ge "$burst_until" ]; then
-          echo "$(date -u '+%H:%M:%S') a host was reported for 90 seconds and every launch was refused - back to watching"
-        fi
+          echo "   going for $SHAPE_NAME $OCPUS OCPU / $MEMGB GB ${FD_OVERRIDE:-anywhere}"
+          burst=0
+          burst_until=$(( $(date +%s) + 45 ))
+          while [ "$(date +%s)" -lt "$burst_until" ]; do
+            burst=$(( burst + 1 ))
+            if ask_once; then
+              out yes
+              echo "took the host the capacity report found, after $burst attempt(s)"
+              exit 0
+            fi
+            if [ "$CODE" = "LimitExceeded" ]; then
+              quota_no="$quota_no $OCPUS/$MEMGB"
+              echo "   not allowed $OCPUS/$MEMGB, trying a smaller one while the host lasts"
+              break
+            fi
+            sleep 3
+            still=$(capacity_now "$a2_open")
+            case "$still" in
+              ''|ERR)
+                echo "   the host is gone after $burst attempt(s), somebody else took it"
+                gone=yes
+                break ;;
+            esac
+          done
+          [ "$gone" = yes ] && break
+        done <<EOF
+$hit
+EOF
         FD_OVERRIDE=""
         break ;;
     esac
