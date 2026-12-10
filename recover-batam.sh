@@ -278,6 +278,30 @@ cap_blind=0
 quota_no=""
 looks=0
 looks_last=$(date +%s)
+
+# SAY WHICH CODE THIS IS, BEFORE THE FIRST ASK.
+#
+# On 10 December a leg asked Oracle 174 times over six hours with the free-host
+# watcher switched off, and its log was indistinguishable from a leg that had
+# it. The watcher had been pushed 54 seconds before that leg started, and a
+# run's commit is fixed when the RUN IS CREATED, not when its job begins:
+# cancelling the run ahead of it released the queue without changing the
+# checkout. Three further legs, fifteen hours, were already committed to the old
+# code by the time it came to light.
+#
+# A run that cannot be told apart from an obsolete one is the same fault as a
+# watch that is silent while healthy. So state the commit and what is switched
+# on, and let the log settle it in one line instead of six hours.
+echo "=============================================================="
+echo "recover-batam  commit ${GITHUB_SHA:-unknown}"
+if declare -f capacity_now >/dev/null 2>&1; then
+  echo "  free-host watcher: ON, looking every ${WATCH_SECONDS}s between asks"
+else
+  echo "  free-host watcher: OFF - OLD CODE, blind asks only"
+fi
+echo "  blind asks: every ${EVERY_SECONDS}s for ${LOOP_MINUTES} minutes"
+echo "=============================================================="
+
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   tries=$((tries + 1))
 
