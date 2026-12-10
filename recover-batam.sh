@@ -83,6 +83,13 @@ ask_once() {
 # clock, so consecutive runs differ with nothing stored between them.
 FDS=('' '' '' '"faultDomain":"FAULT-DOMAIN-1",' '' '' '' '"faultDomain":"FAULT-DOMAIN-2",' '' '' '' '"faultDomain":"FAULT-DOMAIN-3",')
 FD=${FDS[$(( ($(date +%s) / 120) % ${#FDS[@]} ))]}
+# EXCEPT when the capacity report has just named the corner with the free host.
+# Then there is nothing to map and no reason to ask anywhere else: go where the
+# host is. An empty override means "wherever Oracle likes", which is still the
+# widest ask, so it is only applied when it actually names a fault domain.
+if [ -n "${FD_OVERRIDE:-}" ]; then
+  FD="\"faultDomain\":\"$FD_OVERRIDE\","
+fi
 # sed cannot supply the fallback: with an empty FD it is given no line at all
 # and prints nothing, so the empty case has to be handled by the shell.
 WHERE=${FD:+$(printf '%s' "$FD" | sed -E 's/.*"(FAULT-DOMAIN-[0-9])".*/\1/')}
@@ -187,10 +194,85 @@ try:
 except Exception: print("ERR")' 2>/dev/null
 }
 
+# ASK WHETHER THERE IS A HOST, WITHOUT SPENDING A LAUNCH REQUEST.
+#
+# 10 December, after six weeks and fourteen thousand launch requests that all
+# came back "Out of host capacity". The flaw was never the asking, it was the
+# RATE of looking. Oracle rate limits LAUNCHES hard, so the fastest honest
+# cadence is one blind attempt every minute or two, and when a free ARM host
+# appears in a contested region it is gone in seconds. We were checking a
+# doorway every two minutes and wondering why we never saw it open.
+#
+# computeCapacityReports answers the same question - is there a host for this
+# shape - and it is a DIFFERENT endpoint with a far looser limit. Measured on
+# this account: twelve reports in 4.6 seconds, every one a real answer, not one
+# throttled. One request also covers SEVERAL configurations at once.
+#
+# So: look every few seconds for free, and spend a launch only when Oracle has
+# just said there is something to take. The blind attempts stay on their old
+# cadence underneath, because a report that is wrong must not be able to stop us
+# asking altogether.
+capacity_now() {
+  local d bh ss sig body path="/20160918/computeCapacityReports"
+  body=$(A2=$1 python3 -c '
+import json, os, sys
+cfgs = []
+# Largest first: the reply is read in order and the biggest machine we are
+# allowed is the one worth having if a host can hold it.
+for o, m in ((4, 24), (2, 12), (1, 6), (1, 1)):
+    cfgs.append({"instanceShape": "VM.Standard.A1.Flex",
+                 "instanceShapeConfig": {"ocpus": o, "memoryInGBs": m}})
+for fd in ("FAULT-DOMAIN-1", "FAULT-DOMAIN-2", "FAULT-DOMAIN-3"):
+    cfgs.append({"instanceShape": "VM.Standard.A1.Flex",
+                 "instanceShapeConfig": {"ocpus": 1, "memoryInGBs": 6},
+                 "faultDomain": fd})
+# A2 only once it is sizeable. While its ratio range is 0 to 0 the API rejects
+# the WHOLE report with InvalidParameter, which would blind the watch for A1 too.
+if os.environ.get("A2") == "yes":
+    cfgs.append({"instanceShape": "VM.Standard.A2.Flex",
+                 "instanceShapeConfig": {"ocpus": 1, "memoryInGBs": 6}})
+print(json.dumps({"compartmentId": sys.argv[1],
+                  "availabilityDomain": "CLhg:AP-BATAM-1-AD-1",
+                  "shapeAvailabilities": cfgs}))' "$TENANCY")
+
+  d=$(LC_ALL=C date -u "+%a, %d %b %Y %H:%M:%S GMT")
+  bh=$(printf '%s' "$body" | openssl dgst -sha256 -binary | openssl enc -e -base64 -A)
+  ss=$(printf '(request-target): post %s\ndate: %s\nhost: %s\ncontent-length: %s\ncontent-type: application/json\nx-content-sha256: %s' \
+        "$path" "$d" "$HOST" "${#body}" "$bh")
+  sig=$(sign "$ss")
+  curl -s --max-time 25 -X POST "https://$HOST$path" \
+    -H "date: $d" -H "host: $HOST" -H "content-length: ${#body}" \
+    -H "content-type: application/json" -H "x-content-sha256: $bh" \
+    -H "Authorization: Signature version=\"1\",keyId=\"$KEYID\",algorithm=\"rsa-sha256\",headers=\"(request-target) date host content-length content-type x-content-sha256\",signature=\"$sig\"" \
+    --data-binary "$body" \
+  | python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+    avail = d["shapeAvailabilities"]
+except Exception:
+    # Unreadable is NOT the same fact as "no host", and printing nothing for
+    # both is how a watch dies quietly. This project has made that mistake.
+    print("ERR"); sys.exit()
+for s in avail:
+    if s.get("availabilityStatus") == "AVAILABLE":
+        c = s.get("instanceShapeConfig") or {}
+        print("%s %s %s %s" % (s.get("instanceShape"),
+                               int(float(c.get("ocpus") or 1)),
+                               int(float(c.get("memoryInGBs") or 1)),
+                               s.get("faultDomain") or ""))
+        break' 2>/dev/null
+}
+
+WATCH_SECONDS=${WATCH_SECONDS:-5}
+
 DEADLINE=$(( $(date +%s) + LOOP_MINUTES * 60 ))
 tries=0
 a2_open=no
 a2_last=0
+cap_blind=0
+looks=0
+looks_last=$(date +%s)
 while [ "$(date +%s)" -lt "$DEADLINE" ]; do
   tries=$((tries + 1))
 
@@ -231,7 +313,71 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     echo "stopped after $tries tries because there is a server"
     exit 0
   fi
-  sleep "$EVERY_SECONDS"
+
+  # THE GAP BETWEEN BLIND ATTEMPTS IS NOW SPENT WATCHING, NOT SLEEPING.
+  waited=0
+  while [ "$waited" -lt "$EVERY_SECONDS" ]; do
+    sleep "$WATCH_SECONDS"
+    waited=$(( waited + WATCH_SECONDS ))
+    looks=$(( looks + 1 ))
+    hit=$(capacity_now "$a2_open")
+    case "$hit" in
+      '') ;;
+      ERR)
+        cap_blind=$(( cap_blind + 1 ))
+        # Say it once per spell rather than every few seconds, but never not at all.
+        if [ "$cap_blind" = 1 ]; then
+          echo "$(date -u '+%H:%M:%S') the capacity report cannot be read - watching is blind, blind attempts continue"
+        fi ;;
+      *)
+        cap_blind=0
+        set -- $hit
+        echo "$(date -u '+%H:%M:%S') ORACLE SAYS A HOST EXISTS: $1 $2 OCPU / $3 GB ${4:-anywhere} - going for it now"
+        SHAPE_NAME=$1; OCPUS=$2; MEMGB=$3; FD_OVERRIDE=${4:-}
+
+        # KEEP TRYING WHILE THE HOST IS STILL THERE, NOT A FIXED NUMBER OF TIMES.
+        #
+        # A fixed burst of eight was the first version and a dry run showed why
+        # it is wrong: every one of the eight came back rate limited, so it would
+        # have given up 24 seconds in on a host that was still free. Rate
+        # limiting is temporary and a free host is not, so the thing to bound
+        # this by is the HOST, not our patience: ask again while the report still
+        # says it is there, and stop the moment it is gone. The minute cap is
+        # only there so a report stuck on AVAILABLE cannot trap the run.
+        burst=0
+        burst_until=$(( $(date +%s) + 90 ))
+        while [ "$(date +%s)" -lt "$burst_until" ]; do
+          burst=$(( burst + 1 ))
+          if ask_once; then
+            out yes
+            echo "took the host the capacity report found, after $burst attempt(s)"
+            exit 0
+          fi
+          sleep 3
+          still=$(capacity_now "$a2_open")
+          case "$still" in
+            ''|ERR)
+              echo "$(date -u '+%H:%M:%S') the host is gone after $burst attempt(s), somebody else took it - back to watching"
+              break ;;
+          esac
+        done
+        if [ "$(date +%s)" -ge "$burst_until" ]; then
+          echo "$(date -u '+%H:%M:%S') a host was reported for 90 seconds and every launch was refused - back to watching"
+        fi
+        FD_OVERRIDE=""
+        break ;;
+    esac
+  done
+
+  # THE WATCHER HAS TO PROVE IT IS ALIVE.
+  #
+  # It prints nothing when there is no host, which is almost always, so a
+  # watcher that had quietly stopped would read exactly like a quiet region.
+  # One line every half hour with the count, and the count is the proof.
+  if [ $(( $(date +%s) - looks_last )) -ge 1800 ]; then
+    echo "$(date -u '+%H:%M:%S') looked for a free host $looks times so far this run, Oracle has not reported one yet"
+    looks_last=$(date +%s)
+  fi
 done
 out no
 echo "gave up this run after $tries tries over $LOOP_MINUTES minutes; the next scheduled run carries on"
